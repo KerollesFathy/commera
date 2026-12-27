@@ -6,12 +6,15 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_to_date, now_datetime
 
+from commera.api.orders import create_order_refund
 from commera.doc_events.payment_request import on_payment_request_update
+from commera.localization.formatter import email_money
 from commera.notifications import seed_customer_emails
 from commera.plugin_events import NOTIFICATIONS_HANDLER, fire_event, get_event_key
 from commera.storefront_access import get_store_name
 from commera.tests import test_customer_emails, test_payment_hooks
 from commera.tests.test_admin_customers import make_customer, make_item, make_webshop_order
+from commera.tests.test_cod_invoicing import deliver, make_cod_order
 from commera.tests.test_customer_emails import SHOPPER
 
 ORDER_EVENTS = (
@@ -77,6 +80,17 @@ class TestOrderEventEmails(IntegrationTestCase):
 	def fire(self, event: str, sales_order, data: dict | None = None, key: str | None = None):
 		fire_event(event, "Sales Order", sales_order.name, data=data, key=key)
 
+	def make_gateway_refund(self, payment_entry: str, status: str, amount: float = 5):
+		frappe.get_doc(
+			{
+				"doctype": "Gateway Refund",
+				"name": frappe.generate_hash(length=12),
+				"payment_entry": payment_entry,
+				"status": status,
+				"amount": amount,
+			}
+		).db_insert()
+
 	def email_delivery_status(self, event: str, sales_order, key: str | None = None) -> list[str]:
 		return frappe.get_all(
 			"Commera Event Delivery",
@@ -93,15 +107,7 @@ class TestOrderEventEmails(IntegrationTestCase):
 				sales_order = self.make_order()
 
 				if event == "order_refunded":
-					frappe.get_doc(
-						{
-							"doctype": "Gateway Refund",
-							"name": frappe.generate_hash(length=12),
-							"payment_entry": data["payment_entry"],
-							"status": "Processed",
-							"amount": data["amount"],
-						}
-					).db_insert()
+					self.make_gateway_refund(data["payment_entry"], "Processed", data["amount"])
 
 				self.fire(event, sales_order, data, key)
 				self.fire(event, sales_order, data, key)
@@ -111,12 +117,49 @@ class TestOrderEventEmails(IntegrationTestCase):
 				self.assertEqual(email["subject"], subject.format(sales_order.name))
 				self.assertEqual(self.email_delivery_status(event, sales_order, key), ["Done"])
 
-	def test_a_manual_refund_does_not_promise_a_gateway_payment(self):
-		order = self.make_order()
-		order.db_set("custom_ecommerce_payment_mode", "COD")
-		self.fire("order_refunded", order, {"amount": 5}, "manual")
-		self.assertEqual(self.email_delivery_status("order_refunded", order, "manual"), ["Done"])
-		self.assertEqual(self.get_queued_emails(order.name), [])
+	def test_a_recorded_cod_refund_emails_the_shopper_without_promising_a_bank_payment(self):
+		order = make_cod_order()
+		order.db_set("contact_email", SHOPPER)
+		deliver(order)
+
+		payment_entry = create_order_refund(order.name, 100)["payment_entry"]
+
+		self.assertEqual(self.email_delivery_status("order_refunded", order, payment_entry), ["Done"])
+		[email] = [row for row in self.get_queued_emails(order.name) if "refund" in row["subject"].lower()]
+		self.assertEqual(email["recipients"], [SHOPPER])
+		self.assertEqual(email["subject"], f"Your refund for order {order.name} is complete")
+		self.assertIn(email_money(100, order.currency), email["html"])
+		self.assertIn("your refund is complete", email["html"].lower())
+		self.assertNotIn("on its way", email["html"])
+		self.assertNotIn("bank", email["html"].lower())
+
+	def test_a_gateway_refund_that_is_not_processed_sends_nothing(self):
+		for status in ("Pending", "Failed"):
+			with self.subTest(status=status):
+				order = self.make_order()
+				payment_entry = f"ACC-PAY-ZZ-{status}"
+				self.make_gateway_refund(payment_entry, status)
+
+				self.fire(
+					"order_refunded", order, {"payment_entry": payment_entry, "amount": 5}, payment_entry
+				)
+
+				self.assertEqual(self.get_queued_emails(order.name), [])
+
+	def test_a_card_refund_without_a_gateway_refund_sends_nothing(self):
+		order = make_cod_order()
+		order.db_set("contact_email", SHOPPER)
+		deliver(order)
+		with patch("commera.notifications.send"):
+			payment_entry = create_order_refund(order.name, 100)["payment_entry"]
+		frappe.get_doc({"doctype": "Payment Gateway Profile", "name": "ZZ Card"}).db_insert()
+		frappe.db.set_value("Payment Entry", payment_entry, "mode_of_payment", "ZZ Card")
+
+		self.fire("order_refunded", order, {"payment_entry": payment_entry, "amount": 100}, "card")
+
+		self.assertEqual(self.email_delivery_status("order_refunded", order, "card"), ["Done"])
+		subjects = [row["subject"].lower() for row in self.get_queued_emails(order.name)]
+		self.assertFalse([subject for subject in subjects if "refund" in subject])
 
 	def test_a_turned_off_email_sends_nothing(self):
 		self.set_email_row("order_delivered", enabled=0)

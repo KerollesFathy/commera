@@ -37,6 +37,7 @@ EMAIL_SUBJECTS = {
 	"gift_card_received": _lt("You received a {store_name} gift card"),
 	"gift_card_buyer_receipt": _lt("Your {store_name} gift card receipt"),
 }
+MANUAL_REFUND_SUBJECT = _lt("Your refund for order {order_number} is complete")
 EMAIL_LABELS = {
 	"order_confirmation": {
 		"label": _lt("Order confirmation"),
@@ -241,10 +242,16 @@ def get_email_content(email: str, setting, args: dict) -> dict:
 				message=type(error).__name__ if email == "sign_in_code" else None,
 			)
 	return {
-		"subject": str(EMAIL_SUBJECTS[email]).format(**args),
+		"subject": str(get_email_subject(email, args)).format(**args),
 		"template": get_template_name(email),
 		"args": args,
 	}
+
+
+def get_email_subject(email: str, args: dict):
+	if email == "order_refunded" and (args.get("refund") or {}).get("is_manual"):
+		return MANUAL_REFUND_SUBJECT
+	return EMAIL_SUBJECTS[email]
 
 
 def render_customer_email(email: str, args: dict) -> dict:
@@ -262,20 +269,33 @@ def send(event):
 	email = EVENT_EMAILS[event.name]
 	sales_order = frappe.get_doc("Sales Order", event.reference_name)
 	if email == "order_refunded":
-		from commera.gift_cards.accounting import GIFT_CARD_PAYMENT_MODE
 		from commera.plugin_events import gateway_refund_status
 
-		payment_entry_name = event.data.get("payment_entry")
-		is_gift_card_refund = bool(
-			payment_entry_name
-			and frappe.db.get_value("Payment Entry", payment_entry_name, "mode_of_payment")
-			== GIFT_CARD_PAYMENT_MODE
-		)
-		if not is_gift_card_refund and gateway_refund_status(payment_entry_name) != "Processed":
+		payment_entry = event.data.get("payment_entry")
+		if gateway_refund_status(payment_entry) != "Processed" and not is_refund_outside_gateway(
+			payment_entry
+		):
 			return
 	recipient = get_order_recipient(sales_order)
 	if recipient:
 		send_order_email(email, sales_order, [recipient], event.data)
+
+
+def is_refund_outside_gateway(payment_entry: str | None) -> bool:
+	"""True for cash, bank transfer, M-Pesa, and gift card refunds, which no gateway confirms."""
+	from commera.commera_payment_gateways.connectors import PROFILE_DOCTYPE
+	from commera.doc_events.payment_entry import is_manual_refund_gateway
+	from commera.plugin_events import gateway_refund_status
+
+	if not payment_entry or not frappe.db.exists("Payment Entry", payment_entry):
+		return False
+	if gateway_refund_status(payment_entry):
+		return False
+	# A card refund with no Gateway Refund may not have moved any money.
+	mode_of_payment = frappe.db.get_value("Payment Entry", payment_entry, "mode_of_payment")
+	return is_manual_refund_gateway(mode_of_payment) or not (
+		mode_of_payment and frappe.db.exists(PROFILE_DOCTYPE, mode_of_payment)
+	)
 
 
 def get_order_recipient(sales_order) -> str | None:
@@ -381,13 +401,15 @@ def add_delivered_context(context: dict, sales_order, event_data: dict):
 def add_refunded_context(context: dict, sales_order, event_data: dict):
 	from commera.gift_cards.presentation import get_refund_payment_method_details
 
-	details = get_refund_payment_method_details(event_data.get("payment_entry"))
+	payment_entry = event_data.get("payment_entry")
+	details = get_refund_payment_method_details(payment_entry)
 	posting_date = details.get("posting_date")
 	context["refund"] = {
 		"amount": flt(event_data.get("amount")),
 		"refunded_on": formatdate(posting_date) if posting_date else None,
 		"method": details["method"],
 		"is_gift_card": details["is_gift_card"],
+		"is_manual": not details["is_gift_card"] and is_refund_outside_gateway(payment_entry),
 		"masked_code": details["masked_code"],
 	}
 
